@@ -1,92 +1,40 @@
 package main
 
 import (
-	"bufio"
 	"io"
 	"log"
 	"log/slog"
-	"net"
-	"strconv"
-	"strings"
+	"net/http"
+	"time"
 )
 
 func main() {
-	listener, err := net.Listen("tcp", ":5050")
-	if err != nil {
-		log.Fatal("Error listening:", err)
-	}
-	defer listener.Close()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", handleRequest)
 
-	for {
-		conn, err := listener.Accept()
-		if err != nil {
-			log.Println("Error accepting connection:", conn)
-			continue
-		}
-
+	srv := &http.Server{
+		Addr:         ":5050",
+		Handler:      mux,
+		ReadTimeout:  5 * time.Second,
+		WriteTimeout: 10 * time.Second,
+		IdleTimeout:  60 * time.Second,
 	}
+
+	slog.Info("Server listening", "addr", ":5050")
+	log.Fatal(srv.ListenAndServe())
 }
 
-func handleConnection(conn net.Conn) error {
-	reader := bufio.NewReader(conn)
-	headers := make(map[string]string)
+func handleRequest(w http.ResponseWriter, r *http.Request) {
+	slog.Info("Request first line", "method", r.Method, "path", r.URL.Path, "proto", r.Proto)
+	slog.Info("Request headers", "headers", r.Header)
 
-	// Since the request is just a raw byte stream so we need to extract high level things manually
-	// Read for the method, http, path
-	request, err := reader.ReadString('\n')
-	slog.Info("Request first line", request)
+	body, err := io.ReadAll(r.Body)
 	if err != nil {
-		slog.Error("Error while reading request", err)
-		return err
+		http.Error(w, "failed to read body", http.StatusBadRequest)
+		return
 	}
+	slog.Info("Request body", "body", string(body))
 
-	// Extract since this is in part method, path, protocol
-	parts := strings.Fields(request)
-	slog.Info("Request first line parts", parts)
-
-	// Reading the headers
-	for {
-		line, err := reader.ReadString('\n')
-		if err != nil {
-			slog.Error("Error while reading headers", err)
-			return err
-		}
-
-		if line == "\r\n" {
-			break
-		}
-
-		// No split since the value itself might contain ':' for which we don't want to split
-		val := strings.SplitN(line, ":", 2)
-		if len(val) != 2 {
-			slog.Error("Error while parsing headers")
-			return nil
-		}
-
-		headers[strings.ToLower(strings.TrimSpace(val[0]))] = strings.TrimSpace(val[1])
-	}
-	slog.Info("Request headers from proxy", headers)
-
-	// Getting the length of the content that the client is sending
-	bodySize, bodyconverr := strconv.Atoi(headers["content-length"])
-	if bodyconverr != nil {
-		return bodyconverr
-	}
-
-	body := make([]byte, bodySize)
-
-	// Reading the request body
-	_, bodyerr := io.ReadFull(reader, body)
-	if bodyerr != nil {
-		return bodyerr
-	}
-	slog.Info("Request body from proxy", body)
-
-	response := "Response for the request"
-	_, error := conn.Write([]byte(response))
-	if error != nil {
-		log.Println("Error sending response:", conn)
-	}
-
-	return nil
+	w.Header().Set("Content-Type", "text/plain")
+	w.Write([]byte("Response for the request"))
 }

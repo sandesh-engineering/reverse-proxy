@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"log/slog"
 	"net"
 	"strconv"
 	"strings"
@@ -32,33 +31,29 @@ func main() {
 	}
 }
 
-// Takes the things that are provided from clients (req body, headers) to the actual server
 func handleConnection(conn net.Conn) error {
 	defer conn.Close()
 
 	reader := bufio.NewReader(conn)
 	headers := make(map[string]string)
 
-	// Since the request is just a raw byte stream so we need to extract high level things manually
-	// Read for the method, http, path
+	// Read request line
 	request, err := reader.ReadString('\n')
-	slog.Info("Request first line", request)
 	if err != nil {
-		slog.Error("Error while reading request", err)
 		return err
 	}
 
-	// Extract since this is in part method, path, protocol
 	parts := strings.Fields(request)
-	slog.Info("Request first line parts", parts)
+	if len(parts) != 3 {
+		return fmt.Errorf("invalid request line: %s", request)
+	}
 
-	var method, path, protocol = parts[0], parts[1], parts[2]
+	method, path, protocol := parts[0], parts[1], parts[2]
 
-	// Reading the headers
+	// Read request headers
 	for {
 		line, err := reader.ReadString('\n')
 		if err != nil {
-			slog.Error("Error while reading headers", err)
 			return err
 		}
 
@@ -66,67 +61,127 @@ func handleConnection(conn net.Conn) error {
 			break
 		}
 
-		// No split since the value itself might contain ':' for which we don't want to split
 		val := strings.SplitN(line, ":", 2)
 		if len(val) != 2 {
-			slog.Error("Error while parsing headers")
-			return nil
+			return fmt.Errorf("malformed header: %s", line)
 		}
 
-		headers[strings.ToLower(strings.TrimSpace(val[0]))] = strings.TrimSpace(val[1])
-	}
-	slog.Info("Request headers", headers)
-
-	// Getting the length of the content that the client is sending
-	bodySize, bodyconverr := strconv.Atoi(headers["content-length"])
-	if bodyconverr != nil {
-		return bodyconverr
+		headers[strings.ToLower(strings.TrimSpace(val[0]))] =
+			strings.TrimSpace(val[1])
 	}
 
-	body := make([]byte, bodySize)
+	// Read request body
+	var body []byte
 
-	// Reading the request body
-	_, bodyerr := io.ReadFull(reader, body)
-	if bodyerr != nil {
-		return bodyerr
-	}
-	slog.Info("Request body", body)
+	if contentLength := headers["content-length"]; contentLength != "" {
+		bodySize, err := strconv.Atoi(contentLength)
+		if err != nil || bodySize < 0 {
+			return fmt.Errorf("invalid content-length")
+		}
 
-	// Forward the request to the actual server
-	connection, err := net.DialTimeout("tcp", "localhost:5050", 5*time.Second)
-	if err != nil {
-		slog.Error("Error from server", err)
-		return err
-	}
-
-	// Forwarding all of the things that have been received till now
-	writer := bufio.NewWriter(connection)
-	_, reqlineerr := fmt.Fprintf(writer, "%s %s %s\r\n", method, path, protocol)
-	if reqlineerr != nil {
-		return reqlineerr
-	}
-	for key, val := range headers {
-		_, err := writer.WriteString(fmt.Sprintf("%s: %s\r\n", key, val))
-		if err != nil {
+		body = make([]byte, bodySize)
+		if _, err := io.ReadFull(reader, body); err != nil {
 			return err
 		}
 	}
-	writer.WriteString("\r\n")
-	writer.Write(body)
-	flusherr := writer.Flush()
-	if flusherr != nil {
-		return flusherr
-	}
 
-	response, readerr := bufio.NewReader(connection).ReadString('\n')
+	// Connect to upstream
+	connection, err := net.DialTimeout("tcp", "localhost:5050", 5*time.Second)
 	if err != nil {
-		slog.Error("Failed to read response", readerr)
-		return readerr
+		return err
+	}
+	defer connection.Close()
+
+	// Forward request
+	writer := bufio.NewWriter(connection)
+
+	if _, err := fmt.Fprintf(writer, "%s %s %s\r\n", method, path, protocol); err != nil {
+		return err
 	}
 
-	slog.Info("Response from server", response)
+	for key, val := range headers {
+		if _, err := fmt.Fprintf(writer, "%s: %s\r\n", key, val); err != nil {
+			return err
+		}
+	}
 
-	conn.Write([]byte(response))
+	if _, err := writer.WriteString("\r\n"); err != nil {
+		return err
+	}
 
-	return nil
+	if _, err := writer.Write(body); err != nil {
+		return err
+	}
+
+	if err := writer.Flush(); err != nil {
+		return err
+	}
+
+	// Read upstream response
+	upstreamReader := bufio.NewReader(connection)
+
+	statusLine, err := upstreamReader.ReadString('\n')
+	if err != nil {
+		return err
+	}
+
+	responseHeaders := make(map[string]string)
+
+	for {
+		line, err := upstreamReader.ReadString('\n')
+		if err != nil {
+			return err
+		}
+
+		if line == "\r\n" {
+			break
+		}
+
+		val := strings.SplitN(line, ":", 2)
+		if len(val) != 2 {
+			return fmt.Errorf("malformed response header: %s", line)
+		}
+
+		responseHeaders[strings.ToLower(strings.TrimSpace(val[0]))] =
+			strings.TrimSpace(val[1])
+	}
+
+	// Read upstream response body
+	var responseBody []byte
+
+	if contentLength := responseHeaders["content-length"]; contentLength != "" {
+		bodySize, err := strconv.Atoi(contentLength)
+		if err != nil || bodySize < 0 {
+			return fmt.Errorf("invalid response content-length")
+		}
+
+		responseBody = make([]byte, bodySize)
+
+		if _, err := io.ReadFull(upstreamReader, responseBody); err != nil {
+			return err
+		}
+	}
+
+	// Forward response to client
+	clientWriter := bufio.NewWriter(conn)
+
+	if _, err := clientWriter.WriteString(statusLine); err != nil {
+		return err
+	}
+
+	for key, val := range responseHeaders {
+		if _, err := fmt.Fprintf(clientWriter, "%s: %s\r\n", key, val); err != nil {
+			return err
+		}
+	}
+
+	if _, err := clientWriter.WriteString("\r\n"); err != nil {
+		return err
+	}
+
+	if _, err := clientWriter.Write(responseBody); err != nil {
+		return err
+	}
+
+	return clientWriter.Flush()
 }
