@@ -2,19 +2,78 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"time"
 )
 
+const (
+	listenAddr        = ":50"
+	upstreamAddr      = "localhost:5050"
+	clientReadTimeout = 10 * time.Second // client must send its whole request in this time
+
+	upstreamDialTimeout   = 5 * time.Second  // connecting to upstream
+	upstreamHeaderTimeout = 5 * time.Second  // longest wait for each read of the response head
+	upstreamIdleTimeout   = 30 * time.Second // longest gap between reads of the response body
+)
+
+// hopByHopHeaders describe a single connection, so the proxy must not forward them.
+// Transfer-Encoding is left out on purpose: chunked bodies are forwarded unchanged.
+var hopByHopHeaders = []string{
+	"connection",
+	"keep-alive",
+	"proxy-connection",
+	"upgrade",
+	"te",
+	"trailer",
+	"proxy-authorization",
+	"proxy-authenticate",
+}
+
+// deadlineReader resets the connection's read deadline before every Read,
+// so a read fails only when no data arrives for timeout. Change timeout
+// to switch phases, for example from the header timeout to the idle timeout.
+type deadlineReader struct {
+	conn    net.Conn
+	timeout time.Duration
+}
+
+func (r *deadlineReader) Read(p []byte) (int, error) {
+	if err := r.conn.SetReadDeadline(time.Now().Add(r.timeout)); err != nil {
+		return 0, err
+	}
+
+	return r.conn.Read(p)
+}
+
+// request is an HTTP request read from the client.
+type request struct {
+	method   string
+	path     string
+	protocol string
+	headers  map[string]string
+	body     []byte
+}
+
+// responseHead is the status line and headers of an upstream response.
+// The body is not stored here: it is streamed straight to the client.
+type responseHead struct {
+	statusLine string
+	statusCode int
+	headers    map[string]string
+}
+
 func main() {
-	listener, err := net.Listen("tcp", ":50")
+	listener, err := net.Listen("tcp", listenAddr)
 	if err != nil {
-		log.Fatal("Error listening:", err)
+		slog.Error("error listening", "addr", listenAddr, "err", err)
+		os.Exit(1)
 	}
 	defer listener.Close()
 
@@ -22,166 +81,379 @@ func main() {
 		// Accepting the connections
 		conn, err := listener.Accept()
 		if err != nil {
-			log.Println("Error accepting connection:", conn)
+			slog.Error("error accepting connection", "err", err)
 			continue
 		}
 
 		// New go routine so that we don't block the clients who want to connect with ones whose request are being forwarded
-		go handleConnection(conn)
+		go func() {
+			if err := handleConnection(conn); err != nil {
+				slog.Error("error handling connection", "client", conn.RemoteAddr().String(), "err", err)
+			}
+		}()
 	}
 }
 
+// handleConnection proxies one request from the client to the upstream
+// server and streams the response back.
 func handleConnection(conn net.Conn) error {
 	defer conn.Close()
 
-	reader := bufio.NewReader(conn)
-	headers := make(map[string]string)
+	// 1. Read the request from the client, within clientReadTimeout
+	if err := conn.SetReadDeadline(time.Now().Add(clientReadTimeout)); err != nil {
+		return err
+	}
 
-	// Read request line
-	request, err := reader.ReadString('\n')
+	req, err := readRequest(bufio.NewReader(conn))
 	if err != nil {
 		return err
 	}
 
-	parts := strings.Fields(request)
-	if len(parts) != 3 {
-		return fmt.Errorf("invalid request line: %s", request)
+	removeHopByHopHeaders(req.headers)
+
+	// 2. Connect to upstream
+	upstream, err := net.DialTimeout("tcp", upstreamAddr, upstreamDialTimeout)
+	if err != nil {
+		return err
+	}
+	defer upstream.Close()
+
+	// 3. Forward the request to upstream
+	if err := writeRequest(bufio.NewWriter(upstream), req); err != nil {
+		return err
 	}
 
-	method, path, protocol := parts[0], parts[1], parts[2]
+	// 4. Read the upstream response status line and headers.
+	// Nothing has reached the client yet, so a timeout can still become a 504.
+	upstreamTimeoutReader := &deadlineReader{conn: upstream, timeout: upstreamHeaderTimeout}
+	upstreamReader := bufio.NewReader(upstreamTimeoutReader)
 
-	// Read request headers
+	resp, err := readResponseHead(upstreamReader)
+	if err != nil {
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			writeGatewayTimeout(conn)
+		}
+		return err
+	}
+
+	removeHopByHopHeaders(resp.headers)
+
+	// 5. Forward the response status line and headers to the client
+	clientWriter := bufio.NewWriter(conn)
+
+	if err := writeResponseHead(clientWriter, resp); err != nil {
+		return err
+	}
+
+	// 6. Forward the response body to the client.
+	// From here, a stalled upstream fails after upstreamIdleTimeout with no data.
+	upstreamTimeoutReader.timeout = upstreamIdleTimeout
+
+	return forwardResponseBody(upstreamReader, clientWriter, resp, req.method)
+}
+
+// writeGatewayTimeout tells the client that upstream took too long to answer.
+// It is only valid before any part of the real response has been sent.
+// The write error is ignored: the connection is being closed anyway.
+func writeGatewayTimeout(conn net.Conn) {
+	_, _ = io.WriteString(conn, "HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+}
+
+// readRequest reads the request line, headers and body from the client.
+func readRequest(reader *bufio.Reader) (*request, error) {
+	line, err := reader.ReadString('\n')
+	if err != nil {
+		return nil, err
+	}
+
+	parts := strings.Fields(line)
+	if len(parts) != 3 {
+		return nil, fmt.Errorf("invalid request line: %s", line)
+	}
+
+	headers, err := readHeaders(reader)
+	if err != nil {
+		return nil, err
+	}
+
+	body, err := readContentLengthBody(reader, headers)
+	if err != nil {
+		return nil, err
+	}
+
+	return &request{
+		method:   parts[0],
+		path:     parts[1],
+		protocol: parts[2],
+		headers:  headers,
+		body:     body,
+	}, nil
+}
+
+// readContentLengthBody reads exactly Content-Length bytes. It returns
+// nil when there is no Content-Length header.
+func readContentLengthBody(reader *bufio.Reader, headers map[string]string) ([]byte, error) {
+	contentLength := headers["content-length"]
+	if contentLength == "" {
+		return nil, nil
+	}
+
+	bodySize, err := strconv.Atoi(contentLength)
+	if err != nil || bodySize < 0 {
+		return nil, fmt.Errorf("invalid content-length")
+	}
+
+	body := make([]byte, bodySize)
+	if _, err := io.ReadFull(reader, body); err != nil {
+		return nil, err
+	}
+
+	return body, nil
+}
+
+// writeRequest sends the request to upstream and flushes it.
+func writeRequest(writer *bufio.Writer, req *request) error {
+	if _, err := fmt.Fprintf(writer, "%s %s %s\r\n", req.method, req.path, req.protocol); err != nil {
+		return err
+	}
+
+	if err := writeHeaders(writer, req.headers); err != nil {
+		return err
+	}
+
+	if _, err := writer.Write(req.body); err != nil {
+		return err
+	}
+
+	return writer.Flush()
+}
+
+// readResponseHead reads the status line and headers from upstream,
+// leaving the body unread in the reader.
+func readResponseHead(reader *bufio.Reader) (*responseHead, error) {
+	statusLine, err := reader.ReadString('\n')
+	if err != nil {
+		return nil, err
+	}
+
+	statusCode, err := parseStatusCode(statusLine)
+	if err != nil {
+		return nil, err
+	}
+
+	headers, err := readHeaders(reader)
+	if err != nil {
+		return nil, err
+	}
+
+	return &responseHead{statusLine: statusLine, statusCode: statusCode, headers: headers}, nil
+}
+
+// parseStatusCode gets the code from a status line like "HTTP/1.1 204 No Content".
+func parseStatusCode(statusLine string) (int, error) {
+	parts := strings.Fields(statusLine)
+	if len(parts) < 2 {
+		return 0, fmt.Errorf("invalid status line: %s", statusLine)
+	}
+
+	code, err := strconv.Atoi(parts[1])
+	if err != nil {
+		return 0, fmt.Errorf("invalid status code: %s", parts[1])
+	}
+
+	return code, nil
+}
+
+// writeResponseHead sends the status line and headers to the client.
+// It does not flush: the body writer is responsible for that.
+func writeResponseHead(writer *bufio.Writer, resp *responseHead) error {
+	if _, err := writer.WriteString(resp.statusLine); err != nil {
+		return err
+	}
+
+	return writeHeaders(writer, resp.headers)
+}
+
+// forwardResponseBody streams the response body from upstream to the client.
+// How the body ends is decided in the order of RFC 9112 section 6.3.
+func forwardResponseBody(upstreamReader *bufio.Reader, clientWriter *bufio.Writer, resp *responseHead, requestMethod string) error {
+	// Send the status line and headers now, so the client is not kept
+	// waiting for them while the body is still on its way.
+	if err := clientWriter.Flush(); err != nil {
+		return err
+	}
+
+	// 1. Responses that never have a body, whatever their headers say
+	if responseHasNoBody(requestMethod, resp.statusCode) {
+		return nil
+	}
+
+	// 2. Chunked body
+	if resp.headers["transfer-encoding"] == "chunked" {
+		return forwardChunkedBody(upstreamReader, clientWriter)
+	}
+
+	// 3. Body of known length (0 means an empty body: nothing to copy)
+	if contentLength := resp.headers["content-length"]; contentLength != "" {
+		bodySize, err := strconv.ParseInt(contentLength, 10, 64)
+		if err != nil || bodySize < 0 {
+			return fmt.Errorf("invalid response content-length")
+		}
+
+		if _, err := io.CopyN(clientWriter, upstreamReader, bodySize); err != nil {
+			return err
+		}
+
+		return clientWriter.Flush()
+	}
+
+	// 4. No framing at all: the body ends when upstream closes the connection.
+	if _, err := io.Copy(clientWriter, upstreamReader); err != nil {
+		return err
+	}
+
+	return clientWriter.Flush()
+}
+
+// responseHasNoBody reports whether a response can never carry a body:
+// any response to HEAD, and 1xx, 204 and 304 responses.
+func responseHasNoBody(requestMethod string, statusCode int) bool {
+	if requestMethod == "HEAD" {
+		return true
+	}
+
+	isInformational := statusCode >= 100 && statusCode < 200
+
+	return isInformational || statusCode == 204 || statusCode == 304
+}
+
+// forwardChunkedBody copies a chunked body from upstream to the client
+// unchanged, including the final zero-size chunk and any trailers.
+func forwardChunkedBody(upstreamReader *bufio.Reader, clientWriter *bufio.Writer) error {
 	for {
-		line, err := reader.ReadString('\n')
+		// 1. Read and forward the chunk size line
+		sizeLine, err := upstreamReader.ReadString('\n')
 		if err != nil {
 			return err
 		}
 
+		if _, err := clientWriter.WriteString(sizeLine); err != nil {
+			return err
+		}
+
+		chunkSize, err := parseChunkSize(sizeLine)
+		if err != nil {
+			return err
+		}
+
+		// 2. Zero-sized chunk means the body is finished
+		if chunkSize == 0 {
+			if err := forwardTrailers(upstreamReader, clientWriter); err != nil {
+				return err
+			}
+			return clientWriter.Flush()
+		}
+
+		// 3. Forward the chunk data and its trailing CRLF
+		if err := forwardChunkData(upstreamReader, clientWriter, chunkSize); err != nil {
+			return err
+		}
+
+		// 4. Send this chunk to the client now instead of waiting for the buffer to fill
+		if err := clientWriter.Flush(); err != nil {
+			return err
+		}
+	}
+}
+
+// parseChunkSize parses the hex size from a chunk size line,
+// ignoring any chunk extensions after ';'.
+func parseChunkSize(sizeLine string) (int64, error) {
+	sizeText := strings.TrimSpace(sizeLine)
+	sizeText = strings.SplitN(sizeText, ";", 2)[0]
+
+	return strconv.ParseInt(sizeText, 16, 64)
+}
+
+// forwardChunkData copies chunkSize bytes of data plus the CRLF that ends the chunk.
+func forwardChunkData(upstreamReader *bufio.Reader, clientWriter *bufio.Writer, chunkSize int64) error {
+	if _, err := io.CopyN(clientWriter, upstreamReader, chunkSize); err != nil {
+		return err
+	}
+
+	crlf := make([]byte, 2)
+
+	if _, err := io.ReadFull(upstreamReader, crlf); err != nil {
+		return err
+	}
+
+	if string(crlf) != "\r\n" {
+		return fmt.Errorf("invalid chunk delimiter")
+	}
+
+	_, err := clientWriter.Write(crlf)
+	return err
+}
+
+// forwardTrailers copies trailer lines after the last chunk,
+// up to and including the empty line that ends the body.
+func forwardTrailers(upstreamReader *bufio.Reader, clientWriter *bufio.Writer) error {
+	for {
+		trailer, err := upstreamReader.ReadString('\n')
+		if err != nil {
+			return err
+		}
+
+		if _, err := clientWriter.WriteString(trailer); err != nil {
+			return err
+		}
+
+		if trailer == "\r\n" {
+			return nil
+		}
+	}
+}
+
+// readHeaders reads header lines until the empty line that ends them.
+// Header names are lowercased.
+func readHeaders(reader *bufio.Reader) (map[string]string, error) {
+	headers := make(map[string]string)
+
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			return nil, err
+		}
+
 		if line == "\r\n" {
-			break
+			return headers, nil
 		}
 
 		val := strings.SplitN(line, ":", 2)
 		if len(val) != 2 {
-			return fmt.Errorf("malformed header: %s", line)
+			return nil, fmt.Errorf("malformed header: %s", line)
 		}
 
-		headers[strings.ToLower(strings.TrimSpace(val[0]))] =
-			strings.TrimSpace(val[1])
+		headers[strings.ToLower(strings.TrimSpace(val[0]))] = strings.TrimSpace(val[1])
 	}
+}
 
-	// Read request body
-	var body []byte
-
-	if contentLength := headers["content-length"]; contentLength != "" {
-		bodySize, err := strconv.Atoi(contentLength)
-		if err != nil || bodySize < 0 {
-			return fmt.Errorf("invalid content-length")
-		}
-
-		body = make([]byte, bodySize)
-		if _, err := io.ReadFull(reader, body); err != nil {
-			return err
-		}
-	}
-
-	// Connect to upstream
-	connection, err := net.DialTimeout("tcp", "localhost:5050", 5*time.Second)
-	if err != nil {
-		return err
-	}
-	defer connection.Close()
-
-	// Forward request
-	writer := bufio.NewWriter(connection)
-
-	if _, err := fmt.Fprintf(writer, "%s %s %s\r\n", method, path, protocol); err != nil {
-		return err
-	}
-
+// writeHeaders writes each header followed by the empty line that ends them.
+func writeHeaders(writer *bufio.Writer, headers map[string]string) error {
 	for key, val := range headers {
 		if _, err := fmt.Fprintf(writer, "%s: %s\r\n", key, val); err != nil {
 			return err
 		}
 	}
 
-	if _, err := writer.WriteString("\r\n"); err != nil {
-		return err
+	_, err := writer.WriteString("\r\n")
+	return err
+}
+
+// removeHopByHopHeaders deletes the headers that only apply to one connection.
+// Deleting a key that isn't in the map does nothing, so no check is needed.
+func removeHopByHopHeaders(headers map[string]string) {
+	for _, name := range hopByHopHeaders {
+		delete(headers, name)
 	}
-
-	if _, err := writer.Write(body); err != nil {
-		return err
-	}
-
-	if err := writer.Flush(); err != nil {
-		return err
-	}
-
-	// Read upstream response
-	upstreamReader := bufio.NewReader(connection)
-
-	statusLine, err := upstreamReader.ReadString('\n')
-	if err != nil {
-		return err
-	}
-
-	responseHeaders := make(map[string]string)
-
-	for {
-		line, err := upstreamReader.ReadString('\n')
-		if err != nil {
-			return err
-		}
-
-		if line == "\r\n" {
-			break
-		}
-
-		val := strings.SplitN(line, ":", 2)
-		if len(val) != 2 {
-			return fmt.Errorf("malformed response header: %s", line)
-		}
-
-		responseHeaders[strings.ToLower(strings.TrimSpace(val[0]))] =
-			strings.TrimSpace(val[1])
-	}
-
-	// Read upstream response body
-	var responseBody []byte
-
-	if contentLength := responseHeaders["content-length"]; contentLength != "" {
-		bodySize, err := strconv.Atoi(contentLength)
-		if err != nil || bodySize < 0 {
-			return fmt.Errorf("invalid response content-length")
-		}
-
-		responseBody = make([]byte, bodySize)
-
-		if _, err := io.ReadFull(upstreamReader, responseBody); err != nil {
-			return err
-		}
-	}
-
-	// Forward response to client
-	clientWriter := bufio.NewWriter(conn)
-
-	if _, err := clientWriter.WriteString(statusLine); err != nil {
-		return err
-	}
-
-	for key, val := range responseHeaders {
-		if _, err := fmt.Fprintf(clientWriter, "%s: %s\r\n", key, val); err != nil {
-			return err
-		}
-	}
-
-	if _, err := clientWriter.WriteString("\r\n"); err != nil {
-		return err
-	}
-
-	if _, err := clientWriter.Write(responseBody); err != nil {
-		return err
-	}
-
-	return clientWriter.Flush()
 }
