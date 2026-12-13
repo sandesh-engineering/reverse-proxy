@@ -2,14 +2,18 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 )
 
@@ -21,6 +25,10 @@ const (
 	upstreamDialTimeout   = 5 * time.Second  // connecting to upstream
 	upstreamHeaderTimeout = 5 * time.Second  // longest wait for each read of the response head
 	upstreamIdleTimeout   = 30 * time.Second // longest gap between reads of the response body
+
+	// On Ctrl+C, the longest wait for in-flight connections to finish.
+	// Longer than clientReadTimeout, so idle keep-alive clients time out first.
+	shutdownTimeout = 15 * time.Second
 )
 
 // hopByHopHeaders describe a single connection, so the proxy must not forward them.
@@ -70,33 +78,75 @@ type responseHead struct {
 }
 
 func main() {
+	// ctx is cancelled when the process gets Ctrl+C (SIGINT) or SIGTERM.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	listener, err := net.Listen("tcp", listenAddr)
 	if err != nil {
 		slog.Error("error listening", "addr", listenAddr, "err", err)
 		os.Exit(1)
 	}
-	defer listener.Close()
+
+	// On shutdown, close the listener: the blocked Accept below then returns an error.
+	go func() {
+		<-ctx.Done()
+		listener.Close()
+	}()
+
+	// wg counts the connections still being handled.
+	var wg sync.WaitGroup
 
 	for {
 		// Accepting the connections
 		conn, err := listener.Accept()
 		if err != nil {
+			if ctx.Err() != nil {
+				break // shutting down: stop accepting
+			}
 			slog.Error("error accepting connection", "err", err)
 			continue
 		}
 
 		// New go routine so that we don't block the clients who want to connect with ones whose request are being forwarded
+		wg.Add(1)
 		go func() {
-			if err := handleConnection(conn); err != nil {
+			defer wg.Done()
+			if err := handleConnection(ctx, conn); err != nil {
 				slog.Error("error handling connection", "client", conn.RemoteAddr().String(), "err", err)
 			}
 		}()
 	}
+
+	shutdown(&wg)
+}
+
+// shutdown waits for in-flight connections to finish, at most shutdownTimeout,
+// then closes the idle upstream connections in the pool.
+func shutdown(wg *sync.WaitGroup) {
+	slog.Info("shutting down, waiting for connections to finish")
+
+	// wg.Wait blocks, so run it in a goroutine that closes done when it returns.
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		slog.Info("all connections finished")
+	case <-time.After(shutdownTimeout):
+		slog.Warn("shutdown timeout reached, closing remaining connections")
+	}
+
+	closePool()
 }
 
 // handleConnection serves requests from one client connection until the
 // client leaves, asks to close, or an error happens (HTTP keep-alive).
-func handleConnection(conn net.Conn) error {
+// On shutdown it finishes the current request and then stops.
+func handleConnection(ctx context.Context, conn net.Conn) error {
 	defer conn.Close()
 
 	reader := bufio.NewReader(conn)
@@ -108,6 +158,11 @@ func handleConnection(conn net.Conn) error {
 			return err
 		}
 		if isLast {
+			break
+		}
+
+		// Shutting down: don't wait for another request on this connection.
+		if ctx.Err() != nil {
 			break
 		}
 	}
@@ -447,15 +502,18 @@ func handleSingleRequest(reader *bufio.Reader, conn net.Conn) (bool, error) {
 
 	removeHopByHopHeaders(req.headers)
 
-	// 2. Connect to upstream
-	upstream, err := getConnectionFromPool()
-	// upstream, err := net.DialTimeout("tcp", upstreamAddr, upstreamDialTimeout)
+	// 2–4. Send the request upstream and read the response head.
+	// Nothing has reached the client yet, so a timeout can still become a 504.
+	upstream, resp, err := sendToUpstream(req)
 	if err != nil {
-		return isLast, err
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			writeGatewayTimeout(conn)
+		}
+		return true, err
 	}
-	upstream.timeoutReader.timeout = upstreamHeaderTimeout
-	// defer upstream.conn.Close()
 
+	// Done with this request: put the upstream connection back in the pool
+	// if it ended cleanly, otherwise close it.
 	reusable := false
 	defer func() {
 		if reusable {
@@ -464,24 +522,6 @@ func handleSingleRequest(reader *bufio.Reader, conn net.Conn) (bool, error) {
 			upstream.conn.Close()
 		}
 	}()
-
-	// 3. Forward the request to upstream
-	if err := writeRequest(bufio.NewWriter(upstream.conn), req); err != nil {
-		return isLast, err
-	}
-
-	// 4. Read the upstream response status line and headers.
-	// Nothing has reached the client yet, so a timeout can still become a 504.
-	// upstreamTimeoutReader := &deadlineReader{conn: upstream.conn, timeout: upstreamHeaderTimeout}
-	// upstreamReader := bufio.NewReader(upstreamTimeoutReader)
-
-	resp, err := readResponseHead(upstream.reader)
-	if err != nil {
-		if errors.Is(err, os.ErrDeadlineExceeded) {
-			writeGatewayTimeout(conn)
-		}
-		return isLast, err
-	}
 
 	upstreamWantsClose := strings.EqualFold(resp.headers["connection"], "close")
 	if upstreamWantsClose {
@@ -498,7 +538,6 @@ func handleSingleRequest(reader *bufio.Reader, conn net.Conn) (bool, error) {
 
 	// 6. Forward the response body to the client.
 	// From here, a stalled upstream fails after upstreamIdleTimeout with no data.
-	// upstreamTimeoutReader.timeout = upstreamIdleTimeout
 	upstream.timeoutReader.timeout = upstreamIdleTimeout
 
 	mustClose, err := forwardResponseBody(upstream.reader, clientWriter, resp, req.method)
@@ -523,23 +562,14 @@ type upstreamConn struct {
 var pool = make(chan *upstreamConn, 20)
 
 // getConnectionFromPool reuses an idle upstream connection if the pool has
-// one, otherwise it dials a new one and builds its readers.
-func getConnectionFromPool() (*upstreamConn, error) {
+// one (reused = true), otherwise it dials a new one.
+func getConnectionFromPool() (uc *upstreamConn, reused bool, err error) {
 	select {
 	case uc := <-pool:
-		return uc, nil
+		return uc, true, nil
 	default:
-		upstream, err := net.DialTimeout("tcp", upstreamAddr, upstreamDialTimeout)
-		if err != nil {
-			return nil, err
-		}
-
-		timeoutReader := &deadlineReader{conn: upstream, timeout: upstreamHeaderTimeout}
-		return &upstreamConn{
-			conn:          upstream,
-			timeoutReader: timeoutReader,
-			reader:        bufio.NewReader(timeoutReader),
-		}, nil
+		uc, err := dialUpstream()
+		return uc, false, err
 	}
 }
 
@@ -553,4 +583,76 @@ func setConnectionToPool(uc *upstreamConn) {
 		// Pool full: we don't need another idle connection.
 		uc.conn.Close()
 	}
+}
+
+// closePool closes every idle upstream connection left in the pool.
+func closePool() {
+	for {
+		select {
+		case uc := <-pool:
+			uc.conn.Close()
+		default:
+			return // pool is empty
+		}
+	}
+}
+
+// dialUpstream opens a new upstream connection and builds its readers.
+func dialUpstream() (*upstreamConn, error) {
+	upstream, err := net.DialTimeout("tcp", upstreamAddr, upstreamDialTimeout)
+	if err != nil {
+		return nil, err
+	}
+
+	timeoutReader := &deadlineReader{conn: upstream, timeout: upstreamHeaderTimeout}
+	return &upstreamConn{
+		conn:          upstream,
+		timeoutReader: timeoutReader,
+		reader:        bufio.NewReader(timeoutReader),
+	}, nil
+}
+
+// sendToUpstream sends the request and reads the response head.
+// A pooled connection may have been closed by upstream while it sat idle
+// (stale). If so, it retries once on a freshly dialed connection.
+// On error, the upstream connection is already closed.
+func sendToUpstream(req *request) (*upstreamConn, *responseHead, error) {
+	uc, reused, err := getConnectionFromPool()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	resp, err := writeRequestReadHead(uc, req)
+
+	// Retry only a reused connection, and not on a timeout:
+	// a timeout means upstream is alive but slow (that's the 504 case).
+	if err != nil && reused && !errors.Is(err, os.ErrDeadlineExceeded) {
+		uc.conn.Close()
+
+		uc, err = dialUpstream()
+		if err != nil {
+			return nil, nil, err
+		}
+
+		resp, err = writeRequestReadHead(uc, req)
+	}
+
+	if err != nil {
+		uc.conn.Close()
+		return nil, nil, err
+	}
+
+	return uc, resp, nil
+}
+
+// writeRequestReadHead does one attempt on one upstream connection:
+// write the request, then read the response status line and headers.
+func writeRequestReadHead(uc *upstreamConn, req *request) (*responseHead, error) {
+	uc.timeoutReader.timeout = upstreamHeaderTimeout
+
+	if err := writeRequest(bufio.NewWriter(uc.conn), req); err != nil {
+		return nil, err
+	}
+
+	return readResponseHead(uc.reader)
 }
