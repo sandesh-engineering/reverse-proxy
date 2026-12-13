@@ -448,23 +448,34 @@ func handleSingleRequest(reader *bufio.Reader, conn net.Conn) (bool, error) {
 	removeHopByHopHeaders(req.headers)
 
 	// 2. Connect to upstream
-	upstream, err := net.DialTimeout("tcp", upstreamAddr, upstreamDialTimeout)
+	upstream, err := getConnectionFromPool()
+	// upstream, err := net.DialTimeout("tcp", upstreamAddr, upstreamDialTimeout)
 	if err != nil {
 		return isLast, err
 	}
-	defer upstream.Close()
+	upstream.timeoutReader.timeout = upstreamHeaderTimeout
+	// defer upstream.conn.Close()
+
+	reusable := false
+	defer func() {
+		if reusable {
+			setConnectionToPool(upstream)
+		} else {
+			upstream.conn.Close()
+		}
+	}()
 
 	// 3. Forward the request to upstream
-	if err := writeRequest(bufio.NewWriter(upstream), req); err != nil {
+	if err := writeRequest(bufio.NewWriter(upstream.conn), req); err != nil {
 		return isLast, err
 	}
 
 	// 4. Read the upstream response status line and headers.
 	// Nothing has reached the client yet, so a timeout can still become a 504.
-	upstreamTimeoutReader := &deadlineReader{conn: upstream, timeout: upstreamHeaderTimeout}
-	upstreamReader := bufio.NewReader(upstreamTimeoutReader)
+	// upstreamTimeoutReader := &deadlineReader{conn: upstream.conn, timeout: upstreamHeaderTimeout}
+	// upstreamReader := bufio.NewReader(upstreamTimeoutReader)
 
-	resp, err := readResponseHead(upstreamReader)
+	resp, err := readResponseHead(upstream.reader)
 	if err != nil {
 		if errors.Is(err, os.ErrDeadlineExceeded) {
 			writeGatewayTimeout(conn)
@@ -472,6 +483,10 @@ func handleSingleRequest(reader *bufio.Reader, conn net.Conn) (bool, error) {
 		return isLast, err
 	}
 
+	upstreamWantsClose := strings.EqualFold(resp.headers["connection"], "close")
+	if upstreamWantsClose {
+		isLast = true
+	}
 	removeHopByHopHeaders(resp.headers)
 
 	// 5. Forward the response status line and headers to the client
@@ -483,12 +498,59 @@ func handleSingleRequest(reader *bufio.Reader, conn net.Conn) (bool, error) {
 
 	// 6. Forward the response body to the client.
 	// From here, a stalled upstream fails after upstreamIdleTimeout with no data.
-	upstreamTimeoutReader.timeout = upstreamIdleTimeout
+	// upstreamTimeoutReader.timeout = upstreamIdleTimeout
+	upstream.timeoutReader.timeout = upstreamIdleTimeout
 
-	mustClose, err := forwardResponseBody(upstreamReader, clientWriter, resp, req.method)
+	mustClose, err := forwardResponseBody(upstream.reader, clientWriter, resp, req.method)
 	if err != nil {
 		return true, err
 	}
 
+	if !mustClose && !upstreamWantsClose {
+		reusable = true
+	}
+
 	return isLast || mustClose, nil
+}
+
+// Pooling
+type upstreamConn struct {
+	conn          net.Conn
+	reader        *bufio.Reader
+	timeoutReader *deadlineReader
+}
+
+var pool = make(chan *upstreamConn, 20)
+
+// getConnectionFromPool reuses an idle upstream connection if the pool has
+// one, otherwise it dials a new one and builds its readers.
+func getConnectionFromPool() (*upstreamConn, error) {
+	select {
+	case uc := <-pool:
+		return uc, nil
+	default:
+		upstream, err := net.DialTimeout("tcp", upstreamAddr, upstreamDialTimeout)
+		if err != nil {
+			return nil, err
+		}
+
+		timeoutReader := &deadlineReader{conn: upstream, timeout: upstreamHeaderTimeout}
+		return &upstreamConn{
+			conn:          upstream,
+			timeoutReader: timeoutReader,
+			reader:        bufio.NewReader(timeoutReader),
+		}, nil
+	}
+}
+
+// setConnectionToPool keeps an idle upstream connection for reuse.
+// If the pool is already full, the connection is closed instead.
+func setConnectionToPool(uc *upstreamConn) {
+	select {
+	case pool <- uc:
+		// There was room: the connection now waits in the pool.
+	default:
+		// Pool full: we don't need another idle connection.
+		uc.conn.Close()
+	}
 }

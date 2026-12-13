@@ -2,6 +2,7 @@
 - Transfer encoding chunk transferring without content length (HTTP 1.1 feature)
 - Read and Write buffer
 - Need of timeouts
+- Connection pooling and reuse as well as keeping alive the clients connections as it reduces the TCP overhead and clients can send multiple simultaneous requests via same connection. (Conditions only when the connection is safe to reuse: no error, mustClose is false, and the upstream didn't say Connection: close.)
 
 MILESTONES:
 MILESTONE 3 — Robust response handling
