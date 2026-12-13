@@ -94,62 +94,25 @@ func main() {
 	}
 }
 
-// handleConnection proxies one request from the client to the upstream
-// server and streams the response back.
+// handleConnection serves requests from one client connection until the
+// client leaves, asks to close, or an error happens (HTTP keep-alive).
 func handleConnection(conn net.Conn) error {
 	defer conn.Close()
 
-	// 1. Read the request from the client, within clientReadTimeout
-	if err := conn.SetReadDeadline(time.Now().Add(clientReadTimeout)); err != nil {
-		return err
-	}
+	reader := bufio.NewReader(conn)
 
-	req, err := readRequest(bufio.NewReader(conn))
-	if err != nil {
-		return err
-	}
-
-	removeHopByHopHeaders(req.headers)
-
-	// 2. Connect to upstream
-	upstream, err := net.DialTimeout("tcp", upstreamAddr, upstreamDialTimeout)
-	if err != nil {
-		return err
-	}
-	defer upstream.Close()
-
-	// 3. Forward the request to upstream
-	if err := writeRequest(bufio.NewWriter(upstream), req); err != nil {
-		return err
-	}
-
-	// 4. Read the upstream response status line and headers.
-	// Nothing has reached the client yet, so a timeout can still become a 504.
-	upstreamTimeoutReader := &deadlineReader{conn: upstream, timeout: upstreamHeaderTimeout}
-	upstreamReader := bufio.NewReader(upstreamTimeoutReader)
-
-	resp, err := readResponseHead(upstreamReader)
-	if err != nil {
-		if errors.Is(err, os.ErrDeadlineExceeded) {
-			writeGatewayTimeout(conn)
+	// Keep alive the connection
+	for {
+		isLast, err := handleSingleRequest(reader, conn)
+		if err != nil {
+			return err
 		}
-		return err
+		if isLast {
+			break
+		}
 	}
 
-	removeHopByHopHeaders(resp.headers)
-
-	// 5. Forward the response status line and headers to the client
-	clientWriter := bufio.NewWriter(conn)
-
-	if err := writeResponseHead(clientWriter, resp); err != nil {
-		return err
-	}
-
-	// 6. Forward the response body to the client.
-	// From here, a stalled upstream fails after upstreamIdleTimeout with no data.
-	upstreamTimeoutReader.timeout = upstreamIdleTimeout
-
-	return forwardResponseBody(upstreamReader, clientWriter, resp, req.method)
+	return nil
 }
 
 // writeGatewayTimeout tells the client that upstream took too long to answer.
@@ -274,45 +237,47 @@ func writeResponseHead(writer *bufio.Writer, resp *responseHead) error {
 	return writeHeaders(writer, resp.headers)
 }
 
-// forwardResponseBody streams the response body from upstream to the client.
-// How the body ends is decided in the order of RFC 9112 section 6.3.
-func forwardResponseBody(upstreamReader *bufio.Reader, clientWriter *bufio.Writer, resp *responseHead, requestMethod string) error {
+// forwardResponseBody streams the response body to the client.
+// It reports mustClose = true when the body had no length, so its end was
+// marked only by upstream closing: the client connection must close too.
+func forwardResponseBody(upstreamReader *bufio.Reader, clientWriter *bufio.Writer, resp *responseHead, requestMethod string) (mustClose bool, err error) {
 	// Send the status line and headers now, so the client is not kept
 	// waiting for them while the body is still on its way.
 	if err := clientWriter.Flush(); err != nil {
-		return err
+		return true, err
 	}
 
 	// 1. Responses that never have a body, whatever their headers say
 	if responseHasNoBody(requestMethod, resp.statusCode) {
-		return nil
+		return false, nil
 	}
 
-	// 2. Chunked body
-	if resp.headers["transfer-encoding"] == "chunked" {
-		return forwardChunkedBody(upstreamReader, clientWriter)
+	// 2. Chunked body: the 0 chunk marks the end
+	if strings.EqualFold(resp.headers["transfer-encoding"], "chunked") {
+		return false, forwardChunkedBody(upstreamReader, clientWriter)
 	}
 
 	// 3. Body of known length (0 means an empty body: nothing to copy)
 	if contentLength := resp.headers["content-length"]; contentLength != "" {
 		bodySize, err := strconv.ParseInt(contentLength, 10, 64)
 		if err != nil || bodySize < 0 {
-			return fmt.Errorf("invalid response content-length")
+			return true, fmt.Errorf("invalid response content-length")
 		}
 
 		if _, err := io.CopyN(clientWriter, upstreamReader, bodySize); err != nil {
-			return err
+			return true, err
 		}
 
-		return clientWriter.Flush()
+		return false, clientWriter.Flush()
 	}
 
 	// 4. No framing at all: the body ends when upstream closes the connection.
+	// The client can only see that end if we close its connection as well.
 	if _, err := io.Copy(clientWriter, upstreamReader); err != nil {
-		return err
+		return true, err
 	}
 
-	return clientWriter.Flush()
+	return true, clientWriter.Flush()
 }
 
 // responseHasNoBody reports whether a response can never carry a body:
@@ -456,4 +421,74 @@ func removeHopByHopHeaders(headers map[string]string) {
 	for _, name := range hopByHopHeaders {
 		delete(headers, name)
 	}
+}
+
+func handleSingleRequest(reader *bufio.Reader, conn net.Conn) (bool, error) {
+	isLast := false
+
+	// 1. Read the request from the client, within clientReadTimeout
+	if err := conn.SetReadDeadline(time.Now().Add(clientReadTimeout)); err != nil {
+		return isLast, err
+	}
+
+	req, err := readRequest(reader)
+	if err != nil {
+		// The client closed the connection between requests, or sent nothing
+		// before clientReadTimeout: both are a normal goodbye.
+		if errors.Is(err, io.EOF) || errors.Is(err, os.ErrDeadlineExceeded) {
+			return true, nil
+		}
+		return isLast, err
+	}
+
+	if strings.EqualFold(req.headers["connection"], "close") {
+		isLast = true
+	}
+
+	removeHopByHopHeaders(req.headers)
+
+	// 2. Connect to upstream
+	upstream, err := net.DialTimeout("tcp", upstreamAddr, upstreamDialTimeout)
+	if err != nil {
+		return isLast, err
+	}
+	defer upstream.Close()
+
+	// 3. Forward the request to upstream
+	if err := writeRequest(bufio.NewWriter(upstream), req); err != nil {
+		return isLast, err
+	}
+
+	// 4. Read the upstream response status line and headers.
+	// Nothing has reached the client yet, so a timeout can still become a 504.
+	upstreamTimeoutReader := &deadlineReader{conn: upstream, timeout: upstreamHeaderTimeout}
+	upstreamReader := bufio.NewReader(upstreamTimeoutReader)
+
+	resp, err := readResponseHead(upstreamReader)
+	if err != nil {
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			writeGatewayTimeout(conn)
+		}
+		return isLast, err
+	}
+
+	removeHopByHopHeaders(resp.headers)
+
+	// 5. Forward the response status line and headers to the client
+	clientWriter := bufio.NewWriter(conn)
+
+	if err := writeResponseHead(clientWriter, resp); err != nil {
+		return isLast, err
+	}
+
+	// 6. Forward the response body to the client.
+	// From here, a stalled upstream fails after upstreamIdleTimeout with no data.
+	upstreamTimeoutReader.timeout = upstreamIdleTimeout
+
+	mustClose, err := forwardResponseBody(upstreamReader, clientWriter, resp, req.method)
+	if err != nil {
+		return true, err
+	}
+
+	return isLast || mustClose, nil
 }
