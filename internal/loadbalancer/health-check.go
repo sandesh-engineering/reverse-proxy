@@ -13,7 +13,7 @@ func (lb *LoadBalancerConfig) CheckServerHealthStatus(ctx context.Context, inter
 		for {
 			select {
 			case <-ctx.Done():
-				return 
+				return
 			case <-ticker.C:
 				for _, pool := range lb.upstreamServerPools {
 					pool.SetHealthy(pool.Check())

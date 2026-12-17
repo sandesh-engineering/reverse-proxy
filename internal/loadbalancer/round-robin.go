@@ -46,6 +46,10 @@ func (rrlb *LoadBalancerConfig) UnRegisterUpstream(addr string) error {
 	return nil
 }
 
+func (rrlb *LoadBalancerConfig) Len() int {
+	return len(rrlb.upstreamServerPools)
+}
+
 func (rrlb *LoadBalancerConfig) GetNextUpstreamServer() (*upstream.Pool, error) {
 	if len(rrlb.upstreamServerPools) <= 0 {
 		return nil, errors.New("no servers registered yet")

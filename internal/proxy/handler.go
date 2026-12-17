@@ -4,12 +4,15 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"time"
 
 	"github.com/sandesh-engineering/reverse-proxy/internal/httpwire"
+	"github.com/sandesh-engineering/reverse-proxy/internal/upstream"
 )
 
 // handleConnection serves requests on one client connection (keep-alive).
@@ -48,18 +51,8 @@ func (s *Server) handleSingleRequest(reader *bufio.Reader, conn net.Conn) (isLas
 	isLast = httpwire.WantsClose(req.Headers)
 	httpwire.RemoveHopByHopHeaders(req.Headers)
 
-	// A fresh pick per request, so even one keep-alive client is spread across servers.
-	pool, err := s.balancer.GetNextUpstreamServer()
+	pool, upstreamConn, resp, err := s.pickAndSend(conn, req)
 	if err != nil {
-		return true, err
-	}
-
-	upstreamConn, resp, err := pool.Send(req)
-	if err != nil {
-		// Nothing has reached the client yet, so a timeout can still become a 504.
-		if errors.Is(err, os.ErrDeadlineExceeded) {
-			writeGatewayTimeout(conn)
-		}
 		return true, err
 	}
 
@@ -96,7 +89,52 @@ func (s *Server) handleSingleRequest(reader *bufio.Reader, conn net.Conn) (isLas
 	return isLast || mustClose, nil
 }
 
-// writeGatewayTimeout is only valid before any of the real response has been sent.
-func writeGatewayTimeout(conn net.Conn) {
-	_, _ = io.WriteString(conn, "HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+// pickAndSend picks a fresh server per request, so even one keep-alive client is
+// spread across servers. A server that refuses the connection never saw the request,
+// so it is marked down and the next one is tried. On error, the client has been
+// sent an error response.
+func (s *Server) pickAndSend(conn net.Conn, req *httpwire.Request) (*upstream.Pool, *upstream.Conn, *httpwire.ResponseHead, error) {
+	var lastErr error
+
+	for range s.balancer.Len() {
+		pool, err := s.balancer.GetNextUpstreamServer()
+		if err != nil {
+			writeError(conn, "503 Service Unavailable")
+			return nil, nil, nil, err
+		}
+
+		upstreamConn, resp, err := pool.Send(req)
+		if err == nil {
+			return pool, upstreamConn, resp, nil
+		}
+
+		// Checked before the timeout case: a dial timeout is also a deadline error.
+		if isDialError(err) {
+			if pool.SetHealthy(false) {
+				slog.Warn("upstream is down", "addr", pool.Addr(), "err", err)
+			}
+			lastErr = err
+			continue
+		}
+
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			writeError(conn, "504 Gateway Timeout")
+		} else {
+			writeError(conn, "502 Bad Gateway")
+		}
+		return nil, nil, nil, err
+	}
+
+	writeError(conn, "502 Bad Gateway")
+	return nil, nil, nil, fmt.Errorf("all upstreams failed: %w", lastErr)
+}
+
+func isDialError(err error) bool {
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && opErr.Op == "dial"
+}
+
+// writeError is only valid before any of the real response has been sent.
+func writeError(conn net.Conn, status string) {
+	_, _ = io.WriteString(conn, "HTTP/1.1 "+status+"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 }

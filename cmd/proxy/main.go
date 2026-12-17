@@ -60,6 +60,7 @@ func main() {
 		pool := upstream.NewPool(upstreamCfg)
 		if err := rrlb.RegisterUpstreams(pool); err != nil {
 			slog.Error("error registering the pool into the loadbalancer", "error", err)
+			os.Exit(1)
 		}
 	}
 
