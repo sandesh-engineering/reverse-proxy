@@ -69,8 +69,6 @@ Responses rotate across `:5050`, `:5051` and `:5052`. Stop one backend and the r
 - **5: Load balancing.** Multiple backends, round-robin, health checks, failed backend handling.
 - **6: Advanced features (next).** TLS termination, configuration, routing, caching, metrics.
 
-Notes from each milestone are in [learnings.md](learnings.md).
-
 ## Technical Decisions
 
 ### 1. Raw TCP instead of `net/http`
